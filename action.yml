@@ -1,7 +1,7 @@
 name: atc publish
 description: >-
   Publish the artifacts that a repo's atc.kdl or atc.toml declares to an
-  atc-server console, and optionally sign a release into a channel.
+  atc-server, and optionally sign a release into a channel.
 author: Agency Tool Company
 branding:
   icon: upload-cloud
@@ -44,7 +44,7 @@ inputs:
     default: ""
   console-url:
     description: >-
-      Base URL of the console, for the links in the job summary. Defaults to
+      Base URL of Deploy, for the links in the job summary. Defaults to
       `server`. No link is written when neither is set.
     required: false
     default: ""
@@ -67,7 +67,7 @@ inputs:
   install-url:
     description: >-
       URL of the atc installer. `atc ci github` prints it, and so does the
-      CLI setup page of the console.
+      CLI setup page of Deploy.
     required: true
 
 outputs:
@@ -81,7 +81,7 @@ outputs:
     description: "`true` when this run signed the release. Empty without `deliver`."
     value: ${{ steps.publish.outputs.signed }}
   console-url:
-    description: Console link to the release, when a console URL is known.
+    description: Deploy link to the release, when a Deploy URL is known.
     value: ${{ steps.publish.outputs.console-url }}
 
 runs:

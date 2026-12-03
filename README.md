@@ -50,7 +50,7 @@ Then do these steps:
    [Bitbucket Pipelines](#bitbucket-pipelines). Pin this repository by its
    full 40-character commit SHA. Replace `<install-url>` with the URL of the
    atc installer. The pipeline file that `atc ci` prints holds it, and so
-   does the CLI setup page of the console.
+   does the CLI setup page of Deploy.
 
 4. Push a release tag that starts with `v`:
 
@@ -60,7 +60,7 @@ Then do these steps:
    ```
 
 5. Read the result. The summary lists each artifact and the release, with a
-   console link when a console URL is known. On GitHub, the summary is the job
+   Deploy link when a Deploy URL is known. On GitHub, the summary is the job
    summary, and the step outputs give the release id. On GitLab and
    Bitbucket, the summary is in the job log, and `atc-publish.env` gives the
    outputs.
@@ -101,13 +101,13 @@ jobs:
 |---|---|---|
 | `token` | yes | Operator API key for the org. |
 | `channel` | yes | Server channel, for example `stable`. |
-| `install-url` | yes | https URL of the atc installer. `atc ci github` prints it, and so does the CLI setup page of the console. |
+| `install-url` | yes | https URL of the atc installer. `atc ci github` prints it, and so does the CLI setup page of Deploy. |
 | `version` | no | Version label. The default is the tag or branch name. |
 | `deliver` | no | `true` signs a release into `channel`. The default is `false`. |
 | `signing-key` | with `deliver` | The org signing key: the hex contents of `<org>.key`. |
 | `org` | with `deliver` | Org id. Otherwise the config's `server` block supplies it. |
 | `server` | no | atc-server URL. Otherwise the config's `server` block supplies it. |
-| `console-url` | no | Console base URL for the summary link. The default is `server`. |
+| `console-url` | no | Base URL of Deploy for the summary link. The default is `server`. |
 | `config` | no | Path to `atc.kdl` or `atc.toml`. The default is upward discovery. |
 | `only` | no | Publish only these artifacts. Cannot be used with `deliver`. |
 | `wait` | no | `true` waits until each version is available. |
@@ -120,7 +120,7 @@ jobs:
 | `delivery-id` | The release that the run created or reused. |
 | `version` | The published version label. |
 | `signed` | `true` when this run signed the release. Empty without `deliver`. |
-| `console-url` | Console link to the release, when a console URL is known. |
+| `console-url` | Deploy link to the release, when a Deploy URL is known. |
 
 ## Set up the secrets
 
@@ -135,7 +135,7 @@ secret. Add `--json` for a script.
 
 1. Mint an operator key for CI. Use the role `org_operator`, or
    `org_hook_publisher` when the config declares hooks. Do not use
-   `org_admin`. An org admin mints it in the console: open **Access**, choose **Create API key**,
+   `org_admin`. An org admin mints it in Deploy: open **Access**, choose **Create API key**,
    and pick the role. `atc operator create` does not use an `atc auth login`
    session. It reads an org-admin or platform-admin API key from
    `ATC_ADMIN_TOKEN`, `--admin-token-file` or `--admin-token-stdin`:
@@ -161,6 +161,32 @@ secret. Add `--json` for a script.
    such as `v*`. For a production channel, also require a reviewer. Every
    signed release then needs one approval, and no other branch or pull request
    can read the signing key.
+
+## Images for `oci` artifacts
+
+An `oci` artifact in your config names its image with `source`, for example
+`source "123456789012.dkr.ecr.us-west-2.amazonaws.com/app:latest"`. You do
+not import that image yourself. When the atc cache of the runner does not
+hold it, the action runs `atc oci import` for that image, then publishes
+again. It does this once for each image.
+
+- The runner needs read access to the registry. The import reads the
+  credentials of the runner's Docker config, as `docker pull` does. For
+  Amazon ECR, log in before the action:
+  `aws ecr get-login-password | docker login --username AWS --password-stdin <registry>`.
+- If the import fails, the step fails and names the image.
+- The action imports an image only when the cache does not hold its tag. It
+  does not check the registry for a newer image under a tag that is already
+  cached. The cache is in the home directory of the runner user, so a
+  self-hosted runner keeps it between jobs. On such a runner, a mutable tag
+  such as `latest` keeps the image of its first import. Give each release a
+  new tag or a digest (`app@sha256:…`), or run
+  `atc oci import <source> --platform <platform>` before the action to refresh
+  the tag. A hosted runner starts with an empty cache, so each run imports the
+  current image.
+- An `oci` artifact without `source` uses the image `<name>:latest` that a
+  build on the same runner stored with `atc oci build`. The action does not
+  build it.
 
 ## Signing is required for a release
 
@@ -194,6 +220,177 @@ The action never publishes an unsigned release. With `deliver: true`:
 Masking is not a security boundary. Anyone who can change a workflow that runs
 in the environment can read its secrets. Protect `.github/workflows/` with
 code-owner review, and pin this action by commit SHA.
+
+## Sign a GitHub release
+
+`templates/atc-release.yml` is a workflow for a release that a person makes on
+the GitHub release page. The person uploads the release files there and
+publishes the release. Then the workflow does these steps:
+
+1. It downloads the files of the release.
+2. It signs each file keyless through Sigstore. The signer is the workflow
+   file at the release tag. No Sigstore signing key exists to store.
+3. It copies the files into the bundle source of your `atc.kdl`. Then it runs
+   this action with `deliver: true`, so atc signs the release with the org key.
+4. It attaches a Sigstore bundle, `<file>.sigstore.json`, to the GitHub
+   release for each file.
+
+Devices verify the org-key signature. atcd does not verify the Sigstore bundle
+yet. Until it does, a person can use the bundle to check where a file came
+from:
+
+```bash
+cosign verify-blob app.tar --bundle app.tar.sigstore.json \
+  --certificate-identity https://github.com/<owner>/<repo>/.github/workflows/atc-release.yml@refs/tags/v1.4.0 \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+### Set up the release workflow
+
+1. Copy `templates/atc-release.yml` into the `.github/workflows/` directory of
+   your repository. Keep the file name, because the Sigstore signer is the
+   workflow path.
+2. Replace each value in angle brackets:
+   - `<bundle-source-dir>`: the `source` of the bundle in `atc.kdl`, for
+     example `deploy/app_bundle`. The release files go there.
+   - `<commit-sha>`: the full 40-character commit SHA of this repository.
+   - `<org-id>`, `<channel>` and `<install-url>`: the values that
+     `atc ci github --channel <name>` prints.
+3. Make the `release` environment and its two secrets, as in
+   [Set up the secrets](#set-up-the-secrets). Give the environment a
+   deployment rule that allows only release tags, such as `v*`.
+4. For a production channel, require a reviewer on the environment. The
+   reviewer then approves both signatures: the Sigstore signature and the
+   org-key signature.
+
+### How the workflow keeps the key safe
+
+- The only trigger is a published release. A pull request from a fork cannot
+  start it, and a draft release does not start it.
+- The org key is a secret of the `release` environment. Only the atc step gets
+  it, through the `signing-key` input. No `run:` script reads a secret.
+- The job that holds the key can read the repository, but it cannot write it.
+  A second job attaches the bundles. That job has the write token, but no
+  secret and no OIDC token.
+- Each action is pinned by a commit SHA. Pin this action the same way.
+- The workflow does not run a release file. It only signs and copies it.
+
+A person who can publish a release can start the workflow. So the environment
+reviewer approves each release. Protect `.github/workflows/` with code-owner
+review, as for the publish workflow.
+
+### Private repositories
+
+Sigstore can write a public record of each signature. Choose one of two
+options for a private repository.
+
+**Keyless signing with public Sigstore.** The template does this. It works on
+every GitHub plan. Each signature makes a permanent entry in Rekor, the public
+transparency log of Sigstore. The entry holds the certificate, so anyone can
+read these values in it:
+
+- the owner and the name of the repository, and its numeric ID;
+- the path of the workflow file;
+- the tag and the commit SHA.
+
+The entry does not hold the file. If the names of your repository and your
+tags must stay private, use the second option.
+
+**GitHub artifact attestations.** For a private repository, GitHub signs
+through its own Sigstore instance and writes no entry to the public Rekor.
+This needs GitHub Enterprise Cloud. In the `publish` job, add the permission
+`attestations: write`. Then replace the step that installs cosign and the step
+that signs each file with these two steps:
+
+```yaml
+      - name: Attest the release files
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release-files/*
+
+      - name: Keep the attestation bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir -p -- "$RUNNER_TEMP/sigstore-bundles"
+          cp -- "$BUNDLE" "$RUNNER_TEMP/sigstore-bundles/attestation.sigstore.json"
+```
+
+One attestation then covers all files of the release. To check a file, run
+`gh attestation verify <file> --repo <owner>/<repo>`. These signatures chain
+to the trusted root of GitHub, not to the root of public Sigstore.
+`gh attestation trusted-root` prints it.
+
+## Mirror images into the atc registry
+
+The `mirror` action copies container images from the registry that CI already
+pushes to, for example Amazon ECR, into the registry of your atc-server. Your
+registry stays the canonical copy. The atc copy is a deployment mirror: devices
+and `atc ota publish --from-registry` read it. The action runs on GitHub
+Actions only.
+
+Each image is copied with `skopeo copy --preserve-digests`, so the mirror has
+the same digest as the source. Use `runs-on: ubuntu-24.04` or later: its skopeo
+has `--preserve-digests`, and the skopeo of ubuntu-22.04 does not. On another
+runner, install a current skopeo and jq before the step.
+
+```yaml
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.ECR_PULL_ROLE }}
+          aws-region: us-east-1
+      - uses: aws-actions/amazon-ecr-login@v2
+      - uses: Agency-Tool-Company/atc-action/mirror@<40-character-sha>
+        with:
+          token: ${{ secrets.ATC_TOKEN }}
+          server: atc.example.com
+          namespace: acme
+          platform: linux/amd64
+          images: |
+            123456789012.dkr.ecr.us-east-1.amazonaws.com/core/app:${{ github.ref_name }} core/app:${{ github.ref_name }}
+```
+
+The ECR login step writes the docker config that skopeo reads for the source.
+The `token` is used only for the atc registry.
+
+### Mirror inputs
+
+| Input | Required | Description |
+|---|---|---|
+| `token` | yes | Operator API key of the org, role `org_operator` or higher. |
+| `server` | yes | atc-server host or URL. An `http://` URL turns off TLS verification for the copy. |
+| `namespace` | yes | The org's registry namespace, as Deploy's **Registry** page shows it. |
+| `images` | yes | One image per line: `<source-ref> <repository>:<tag>`. The repository is the path below the namespace. `#` starts a comment. |
+| `platform` | no | Copy only this platform of an image index, for example `linux/amd64`. Empty copies every platform. A source that is one image, not an index, is copied as it is, whatever its platform. |
+
+The `images` output is a JSON array with one object per image: `source`,
+`target` and `digest`.
+
+### Mirror token scope
+
+Today one operator API key gives write access to every repository in the org.
+A key that can write only some repositories does not exist yet. Until it does,
+store the key in an environment that only release tags can use, as in
+[Set up the secrets](#set-up-the-secrets).
+
+### Make a mirrored image installable
+
+A mirrored image is not yet a version that a device installs. To make one,
+mirror a single platform (`platform: linux/amd64`), then publish it:
+
+```bash
+atc ota publish --channel <channel> --from-registry core/app:v1.4.0 \
+  --artifact app --version v1.4.0 --wait
+```
 
 ## GitLab CI
 
@@ -266,7 +463,7 @@ A later job reads the result from the job's dotenv report:
 | `ATC_PUBLISH_DELIVERY_ID` | The release that the run created or reused. Empty without `deliver`. |
 | `ATC_PUBLISH_VERSION` | The published version label. |
 | `ATC_PUBLISH_SIGNED` | `true` when this run signed the release. Empty without `deliver`. |
-| `ATC_PUBLISH_CONSOLE_URL` | Console link to the release, when a console URL is known. |
+| `ATC_PUBLISH_CONSOLE_URL` | Deploy link to the release, when a Deploy URL is known. |
 
 A job that sets `dependencies: []`, or `needs` with `artifacts: false`, does
 not get them. The summary table is in the job log. An error is a line that

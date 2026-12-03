@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The publish step of the atc action. It lints the atc.kdl or atc.toml, runs
-# `atc ota publish`, and reports the result as outputs and a summary. With
+# `atc ota publish`, and reports the result as outputs and a summary. When the
+# publish stops because the atc cache has no image for an `oci` artifact
+# (ATC-E0412), it imports that image and publishes again. With
 # deliver=true it signs the release with the org key and fails unless the
 # release is signed.
 #
@@ -203,29 +205,104 @@ publish_args+=("${only_args[@]+"${only_args[@]}"}")
 
 out_file="$temp/atc-action-publish.json"
 err_file="$temp/atc-action-publish.err"
-# stdout (the JSON report) goes to a file. stderr goes to the log live and to
-# a file, so a failure can be explained. The token reaches atc only as env.
-exec 3> "$out_file"
-set +e
-ATC_SERVER_TOKEN="$token" run_atc --json \
-  "${config_args[@]+"${config_args[@]}"}" "${publish_args[@]}" 2>&1 1>&3 3>&- |
-  tee "$err_file" >&2
-statuses=("${PIPESTATUS[@]}")
-set -e
-exec 3>&-
-publish_status="${statuses[0]}"
 
-if [ "$publish_status" -ne 0 ]; then
+# publish_once: run `atc ota publish` one time. Sets publish_status, and on a
+# failure err_code, err_msg, err_fix and err_docs.
+publish_once() {
+  local -a statuses
+  # stdout (the JSON report) goes to a file. stderr goes to the log live and
+  # to a file, so a failure can be explained. The token reaches atc only as
+  # env.
+  exec 3> "$out_file"
+  set +e
+  ATC_SERVER_TOKEN="$token" run_atc --json \
+    "${config_args[@]+"${config_args[@]}"}" "${publish_args[@]}" 2>&1 1>&3 3>&- |
+    tee "$err_file" >&2
+  statuses=("${PIPESTATUS[@]}")
+  set -e
+  exec 3>&-
+  publish_status="${statuses[0]}"
+  err_code="" err_msg="" err_fix="" err_docs=""
+  [ "$publish_status" -ne 0 ] || return 0
   # Under --json, atc writes its error as one document on stdout
   # ({ok: false, code, message, fix_command, docs_url}), not as text on stderr.
   # Read it from there; stderr still carries any progress lines.
-  err_code="" err_msg="" err_fix="" err_docs=""
   if [ -s "$out_file" ] && jq -e 'type == "object" and .ok == false' "$out_file" > /dev/null 2>&1; then
     err_code="$(jq -r '.code // empty' "$out_file")"
     err_msg="$(jq -r '.message // empty' "$out_file")"
     err_fix="$(jq -r '.fix_command // empty' "$out_file")"
     err_docs="$(jq -r '.docs_url // empty' "$out_file")"
   fi
+}
+
+# import_args_from_fix <fix command>: set import_args to the arguments of
+# `atc oci import` when the fix command is exactly that import, as ATC-E0412
+# gives it: `atc oci import <ref> [--platform <p>] [--layer-format <f>]`.
+# Return 1 for anything else. The command is never run through a shell: each
+# word must be plain (no quote, space or shell character), and only these two
+# flags are accepted.
+import_args_from_fix() {
+  local rest word flag=""
+  local -a words
+  import_args=()
+  case "$1" in
+    'atc oci import '*) rest="${1#atc oci import }" ;;
+    *) return 1 ;;
+  esac
+  set -f
+  # shellcheck disable=SC2206 # split on spaces, globbing is off
+  words=($rest)
+  set +f
+  [ "${#words[@]}" -gt 0 ] || return 1
+  # The reference comes first, and it is not a flag.
+  [[ "${words[0]}" != -* ]] || return 1
+  for word in "${words[@]}"; do
+    [[ "$word" =~ ^[A-Za-z0-9._:/@+=-]+$ ]] || return 1
+    if [ -n "$flag" ]; then
+      [[ "$word" != -* ]] || return 1
+      import_args+=("$flag" "$word")
+      flag=""
+      continue
+    fi
+    case "$word" in
+      --platform | --layer-format) flag="$word" ;;
+      -*) return 1 ;;
+      *)
+        # One reference, first.
+        [ "${#import_args[@]}" -eq 0 ] || return 1
+        import_args+=("$word")
+        ;;
+    esac
+  done
+  [ -z "$flag" ] && [ "${#import_args[@]}" -gt 0 ]
+}
+
+# A config can name an `oci` artifact whose image is not in the atc cache of
+# this runner: a hosted runner starts empty. atc then refuses the publish with
+# ATC-E0412 and names the import that stores the image. Run that import and
+# publish again, once per image, so the config alone says what is published.
+# The cache is the per-user one ($HOME/.local/share/atc), not the isolated
+# config home, so a self-hosted runner keeps it between jobs. The import gets
+# no token: it reads registry credentials from the Docker config of the
+# runner, as `docker pull` does.
+imported=" "
+while :; do
+  publish_once
+  [ "$publish_status" -ne 0 ] || break
+  [ "$err_code" = ATC-E0412 ] || break
+  import_args_from_fix "$err_fix" || break
+  ref="${import_args[0]}"
+  # The same image missing again after its import: importing again would not
+  # help, so report the refusal.
+  case "$imported" in *" $ref "*) break ;; esac
+  imported="$imported$ref "
+  printf 'atc-action: %s\n' "the cache has no image for an oci artifact. Importing $ref, then publishing again." >&2
+  if ! run_atc oci import "${import_args[@]}" >&2; then
+    fail "atc oci import" "could not import $ref, which the config names for an oci artifact. The runner needs read access to that registry: log in to it (docker login) before this step, or import the image yourself with 'atc oci import $ref'."
+  fi
+done
+
+if [ "$publish_status" -ne 0 ]; then
   # Both the error document and stderr are searched for the known failures.
   haystack="$err_msg"$'\n'"$(cat "$err_file")"
   case "$haystack" in
@@ -289,7 +366,7 @@ write_outputs "$delivery_id" "$published_version" "$signed" "$link"
   printf '\nChannel: `%s`\n' "$channel"
   if [ -n "$delivery_id" ]; then
     printf '\nRelease: `%s` (signed: %s)' "$delivery_id" "$signed"
-    [ -n "$link" ] && printf ' [open in console](%s)' "$link"
+    [ -n "$link" ] && printf ' [open in Deploy](%s)' "$link"
     printf '\n\nNo device moves until an assignment, pin or deployment names the release.\n'
   fi
 } | write_summary

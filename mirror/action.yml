@@ -1,0 +1,69 @@
+name: atc mirror
+description: >-
+  Copy container images that CI pushed to its own registry (for example ECR)
+  into the registry of an atc-server, with the same digests. The source
+  registry stays canonical; the atc copy is the deployment mirror.
+author: Agency Tool Company
+branding:
+  icon: copy
+  color: gray-dark
+
+inputs:
+  token:
+    description: >-
+      Operator API key for the org (role org_operator or higher). Store it as
+      a GitHub environment secret.
+    required: true
+  server:
+    description: atc-server host or URL, for example `atc.example.com`.
+    required: true
+  namespace:
+    description: The org's registry namespace, as the Registry page in Deploy shows it.
+    required: true
+  images:
+    description: >-
+      One image per line: `<source-ref> <repository>:<tag>`. The source is any
+      reference skopeo can read with the job's registry login, for example
+      `123456789012.dkr.ecr.us-east-1.amazonaws.com/app:1.4.0`. The
+      repository is the path below the namespace. `#` starts a comment.
+    required: true
+  platform:
+    description: >-
+      Copy only this platform of an image index, `os/arch[/variant]`, for
+      example `linux/amd64`. Empty copies every platform. `atc ota publish
+      --from-registry` needs a single-platform image.
+    required: false
+    default: ""
+
+outputs:
+  images:
+    description: >-
+      JSON array, one object per image: `source`, `target` (the mirror
+      reference) and `digest` (the same on both sides).
+    value: ${{ steps.mirror.outputs.images }}
+
+runs:
+  using: composite
+  steps:
+    # Every input reaches the script through env. A `${{ }}` inlined in `run:`
+    # is printed in the expanded script under debug logging, and it is a
+    # script-injection path.
+    - name: Mirror
+      id: mirror
+      shell: bash
+      env:
+        ATC_ACTION_PLATFORM: github
+        ATC_ACTION_TEMP: ${{ runner.temp }}
+        ATC_ACTION_TOKEN: ${{ inputs.token }}
+        ATC_ACTION_SERVER: ${{ inputs.server }}
+        ATC_ACTION_NAMESPACE: ${{ inputs.namespace }}
+        ATC_ACTION_IMAGES: ${{ inputs.images }}
+        ATC_ACTION_IMAGE_PLATFORM: ${{ inputs.platform }}
+      run: bash "$GITHUB_ACTION_PATH/../scripts/mirror.sh"
+
+    # mirror.sh removes its auth file on exit. This step covers a run that was
+    # killed before that trap ran, which matters on a self-hosted runner.
+    - name: Remove auth file
+      if: always()
+      shell: bash
+      run: rm -rf -- "$RUNNER_TEMP/atc-action-mirror"

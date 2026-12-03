@@ -1,0 +1,135 @@
+# atc-release.yml: sign the files of a GitHub release and publish them to atc.
+#
+# Copy this file, with its name, into the workflows directory of your
+# repository. Then replace each value in angle brackets. The README of this action, section
+# "Sign a GitHub release", gives each value and the setup of the environment.
+#
+# A person uploads the release files on the GitHub release page and publishes
+# the release. Then this workflow:
+#   1. downloads the files of the release;
+#   2. signs each file keyless through Sigstore, as this workflow at the tag;
+#   3. publishes the files to atc and signs a release with the org key;
+#   4. attaches the Sigstore bundles to the GitHub release.
+#
+# The publish job holds the org signing key. It runs in the `release`
+# environment, so it starts only for a release tag and after a reviewer
+# approves it. The key reaches only the atc step, through an input. The job
+# that attaches the bundles has the write token and no secret.
+#
+# Devices verify the org-key signature. atcd does not verify the Sigstore
+# bundle yet.
+name: atc-release
+
+on:
+  release:
+    types: [published]
+
+# Each job names the permissions it needs.
+permissions: {}
+
+# One run per release. A second run of the same release waits.
+concurrency:
+  group: atc-release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: sign and publish
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    permissions:
+      contents: read # read the release files of a private repository
+      id-token: write # get the OIDC token for the Sigstore certificate
+    env:
+      # The `source` of the bundle in your atc.kdl. The release files go there.
+      RELEASE_DIR: <bundle-source-dir>
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/release-files"
+          rm -rf -- "$files"
+          gh release download "$TAG" --dir "$files"
+          # A glob also matches a name that starts with a dot.
+          shopt -s dotglob
+          # A bundle that an earlier run attached is not a release file.
+          rm -f -- "$files"/*.sigstore.json
+          if [ -z "$(ls -A -- "$files")" ]; then
+            echo "::error::release $TAG has no files. Upload them on the release page, then re-run this workflow."
+            exit 1
+          fi
+          ls -l -- "$files"
+
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Sign each file through Sigstore
+        run: |
+          set -euo pipefail
+          files="$RUNNER_TEMP/release-files"
+          bundles="$RUNNER_TEMP/sigstore-bundles"
+          rm -rf -- "$bundles"
+          mkdir -p -- "$bundles"
+          shopt -s dotglob
+          for file in "$files"/*; do
+            name="$(basename -- "$file")"
+            cosign sign-blob --yes --bundle "$bundles/$name.sigstore.json" -- "$file"
+          done
+
+      - name: Put the release files in the bundle source
+        run: |
+          set -euo pipefail
+          mkdir -p -- "$RELEASE_DIR"
+          shopt -s dotglob
+          cp -- "$RUNNER_TEMP/release-files"/* "$RELEASE_DIR/"
+
+      # Save the bundles before the publish. A re-run after a publish reuses
+      # the release, and the atc step then fails. A re-run of the attach job
+      # alone still finds the bundles.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: sigstore-bundles
+          path: ${{ runner.temp }}/sigstore-bundles
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 7
+
+      - uses: Agency-Tool-Company/atc-action@<commit-sha>
+        with:
+          token: ${{ secrets.ATC_TOKEN }}
+          signing-key: ${{ secrets.ATC_SIGNING_KEY }}
+          org: <org-id>
+          channel: <channel>
+          deliver: true
+          install-url: <install-url>
+
+  attach:
+    name: attach the Sigstore bundles
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # upload the bundles to the release
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: sigstore-bundles
+          path: sigstore-bundles
+
+      - name: Attach the bundles to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s dotglob
+          gh release upload "$TAG" sigstore-bundles/*.sigstore.json --clobber

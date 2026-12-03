@@ -66,6 +66,11 @@ write_outputs() {
   } >> "$GITHUB_OUTPUT"
 }
 
+# mirror.sh: the one output, a JSON array on one line.
+write_mirror_outputs() {
+  printf 'images=%s\n' "$1" >> "$GITHUB_OUTPUT"
+}
+
 write_summary() {
   cat >> "$GITHUB_STEP_SUMMARY"
 }

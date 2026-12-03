@@ -22,6 +22,8 @@
 #   token_hint                    how to supply the token
 #   secret_as_stored <name> <raw> <trimmed>   refuse a secret that the
 #                                 platform would not mask once trimmed
+# For mirror.sh, only on a platform that runs the mirror action:
+#   write_mirror_outputs <images-json>
 # For install-atc.sh:
 #   require_path_env              check the runner variables for PATH
 #   add_to_path <dir>             put <dir> on PATH for the later steps
