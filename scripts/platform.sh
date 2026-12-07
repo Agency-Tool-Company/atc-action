@@ -19,9 +19,23 @@
 #   secret_name <token|signing-key>        what the user sets
 #   secret_label <token|signing-key> [bare]   how a value check names it
 #   input_name <input> [bare]     what the user sets for an input
-#   token_hint                    how to supply the token
+#   token_hint [federation]       how to supply the token. With federation,
+#                                 also how to supply a federation rule, on a
+#                                 platform that has one
 #   secret_as_stored <name> <raw> <trimmed>   refuse a secret that the
 #                                 platform would not mask once trimmed
+# For publish.sh, only on a platform where atc can exchange the runner's OIDC
+# token (federation). Without federation_source, publish.sh refuses the
+# federation inputs. An adapter that defines it defines all four, and
+# publish.sh refuses federation when the adapter lacks one of the other three:
+#   federation_source             the credential source that `atc auth status`
+#                                 reports for that exchange
+#   take_id_token_request         before the first child process: keep the
+#                                 runner's OIDC request in shell variables,
+#                                 mask it, and remove it from the environment
+#   require_id_token_request      fail when the runner gave no OIDC request
+#   with_id_token_request <command...>   run the command with the OIDC
+#                                 request in its environment (publish only)
 # For mirror.sh, only on a platform that runs the mirror action:
 #   write_mirror_outputs <images-json>
 # For install-atc.sh:
@@ -81,4 +95,16 @@ platform_list() {
     fi
   done
   printf '%s' "$out"
+}
+
+# unset_id_token_requests: unset each exported variable whose name holds
+# ID_TOKEN_REQUEST_, the form of the OIDC token request of a runner.
+# publish.sh calls it after the take_id_token_request of the adapter. So the
+# request leaves the environment also when the adapter does not take it. The
+# pattern names no platform, so this shared file holds no platform code.
+unset_id_token_requests() {
+  local name
+  for name in $(compgen -e); do
+    case "$name" in *ID_TOKEN_REQUEST_*) unset -v "$name" ;; esac
+  done
 }

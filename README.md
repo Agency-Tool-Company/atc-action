@@ -43,7 +43,9 @@ Then do these steps:
    environment that only release tags can use. See
    [Set up the secrets](#set-up-the-secrets) for GitHub, and the
    [GitLab CI](#gitlab-ci) or [Bitbucket Pipelines](#bitbucket-pipelines)
-   section for those platforms.
+   section for those platforms. On GitHub Actions, a federation rule can
+   replace `ATC_TOKEN`. See
+   [Publish with no stored token](#publish-with-no-stored-token-preview).
 
 3. Add the pipeline file from your platform's section:
    [GitHub Actions](#usage-on-github-actions), [GitLab CI](#gitlab-ci) or
@@ -93,21 +95,156 @@ jobs:
           channel: stable
           deliver: true
           install-url: <install-url>
+          server: <server-url>
 ```
+
+## Publish with no stored token (preview)
+
+On GitHub Actions, the action can publish with no `ATC_TOKEN` secret. The
+job gets an OIDC token from GitHub. `atc` exchanges it at your atc-server for
+a short-lived access token. A federation rule on the server names the
+repository, the environment and an operator API key. The key stays on the
+server, so no API key is in a GitHub secret.
+
+Federation replaces `ATC_TOKEN` only. With `deliver: true`, the job still
+needs the `ATC_SIGNING_KEY` secret of the environment.
+
+### Before you start
+
+- The server must have the `oauth-clients` feature for your org. Ask support
+  to turn it on.
+- Federation works on github.com only. It does not work on GitHub Enterprise
+  Server, GitLab CI or Bitbucket Pipelines.
+- Use the `nightly` track of `atc` (`atc-track: nightly`). The stable `atc`
+  does not read the federation variables yet. The action stops with
+  "set atc-track to nightly" when the installed `atc` does not read the
+  federation variables.
+
+### Set up the rule
+
+1. Mint an operator key for the rule, as in step 1 of
+   [Set up the secrets](#set-up-the-secrets). Use the role `org_operator`, or
+   `org_hook_publisher` when the config declares hooks or a module. Do not
+   store the key in GitHub. Copy its key id. `atc operator ls` prints it.
+
+2. Create the rule. You need an `org_admin` credential, as for
+   `atc operator create`. `gh` must be installed and logged in, because
+   `atc` reads the repository id and the owner id with it:
+
+   ```bash
+   atc operator federate github --server <server-url> \
+     --repo OWNER/NAME --key-id <key-id> --environment release
+   ```
+
+   The command prints the rule. The last two lines are the values for the
+   job:
+
+   ```text
+   ATC_FEDERATION_RULE=<rule-id>
+   ATC_FEDERATION_AUDIENCE=https://atc.example.com
+   ```
+
+   If the output shows no audience, the server has no canonical public
+   origin. Set `ATC_CANONICAL_PUBLIC_ORIGIN` on the server.
+
+3. Store the two values as repository variables, not as secrets. They are
+   not secret: the rule admits only jobs of this repository in the
+   `release` environment.
+
+   ```bash
+   gh variable set ATC_FEDERATION_RULE --body <rule-id>
+   gh variable set ATC_FEDERATION_AUDIENCE --body <audience>
+   ```
+
+4. Protect the `release` environment. Give it a deployment branch rule that
+   allows only release tags, such as `v*`. For a production channel, also
+   require a reviewer. The server does not check the branch of the job. A
+   rule for an environment admits a job on every branch that the
+   environment's protection admits.
+
+### Which events can publish
+
+The server accepts the OIDC token of a job that a `push`,
+`workflow_dispatch`, `release` or `schedule` event starts. A tag push is a
+`push`. The server refuses every other event, `pull_request` and
+`pull_request_target` included.
+
+### The workflow
+
+The job needs `permissions:` with both `contents: read` and
+`id-token: write`, as the example below shows. With `id-token: write`, GitHub
+gives the job an OIDC token. Without it, the step fails and names that
+permission. A `permissions:` block on the job replaces the block of the
+workflow, so the job must also name `contents: read` again.
+
+Set `server` to the server of the rule. The step fails without it, because `atc`
+sends the OIDC token only to a server that the job names. Omit `token`. A
+`token` together with `federation-rule` is an error. So is a non-empty
+`ATC_SERVER_TOKEN`, `ATC_CLIENT_SECRET`, `ATC_CLIENT_ID` or `ATC_CLIENT_SCOPE`
+in the environment of the job.
+
+The action removes an `ATC_FEDERATION_RULE` or
+`ATC_FEDERATION_AUDIENCE` from the environment of the job. It gives `atc` the
+values of its own inputs.
+
+```yaml
+# .github/workflows/release.yml
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # The rule names this environment.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Agency-Tool-Company/atc-action@<commit-sha>
+        with:
+          federation-rule: ${{ vars.ATC_FEDERATION_RULE }}
+          federation-audience: ${{ vars.ATC_FEDERATION_AUDIENCE }}
+          server: <server-url>
+          atc-track: nightly
+          signing-key: ${{ secrets.ATC_SIGNING_KEY }}
+          org: <org-id>
+          channel: stable
+          deliver: true
+          install-url: <install-url>
+      - name: List the devices
+        env:
+          ATC_SERVER_URL: <server-url>
+          ATC_FEDERATION_RULE: ${{ vars.ATC_FEDERATION_RULE }}
+          ATC_FEDERATION_AUDIENCE: ${{ vars.ATC_FEDERATION_AUDIENCE }}
+        run: atc fleet device ls
+```
+
+The action exports no credential to the steps after it. A later step that
+runs `atc` sets `ATC_FEDERATION_RULE`, `ATC_FEDERATION_AUDIENCE` and
+`ATC_SERVER_URL` in its own `env:`. Then `atc` does its own exchange. The
+install step of the action puts `atc` on the `PATH` of the job.
 
 ## Inputs
 
 | Input | Required | Description |
 |---|---|---|
-| `token` | yes | Operator API key for the org. |
+| `token` | yes, without federation | Operator API key for the org. Omit it with `federation-rule`. A non-empty `ATC_CLIENT_SECRET`, `ATC_CLIENT_ID` or `ATC_CLIENT_SCOPE` in the environment of the job is an error with it. |
+| `federation-rule` | with federation | The rule id that `atc operator federate github` printed. See [Publish with no stored token](#publish-with-no-stored-token-preview). |
+| `federation-audience` | with federation | The audience that the same command printed, an `https://` URL. |
 | `channel` | yes | Server channel, for example `stable`. |
-| `install-url` | yes | https URL of the atc installer. `atc ci github` prints it, and so does the CLI setup page of Deploy. |
+| `install-url` | yes | https URL of the atc installer. `atc ci github` prints it, and so does the CLI setup page of Deploy. The step runs the installer only when `<install-url>.sig.v2` verifies with the Agency release key, so the runner needs OpenSSL 3. |
 | `version` | no | Version label. The default is the tag or branch name. |
 | `deliver` | no | `true` signs a release into `channel`. The default is `false`. |
 | `signing-key` | with `deliver` | The org signing key: the hex contents of `<org>.key`. |
 | `org` | with `deliver` | Org id. Otherwise the config's `server` block supplies it. |
-| `server` | no | atc-server URL. Otherwise the config's `server` block supplies it. |
-| `console-url` | no | Base URL of Deploy for the summary link. The default is `server`. |
+| `server` | yes with federation; otherwise yes, unless the job sets `ATC_SERVER_URL` | atc-server URL. With federation, `ATC_SERVER_URL` does not replace it. The config's `server` block does not name it: atc sends the token only to a server that the job names. With no `server` and no `ATC_SERVER_URL`, the step fails before it uses the token. If a private CA signed the server certificate, set `SSL_CERT_FILE` in the job to a file that holds the public roots and your CA. The installer download uses it too. atc does not read the config's `ca-bundle`. |
+| `console-url` | no | Base URL of Deploy for the summary link. The default is `server`. A job that sets only `ATC_SERVER_URL` gets no link unless it sets `console-url`. |
 | `config` | no | Path to `atc.kdl` or `atc.toml`. The default is upward discovery. |
 | `only` | no | Publish only these artifacts. Cannot be used with `deliver`. |
 | `wait` | no | `true` waits until each version is available. |
@@ -134,14 +271,18 @@ values filled in. It mints no key, runs no `gh` command, and prints no
 secret. Add `--json` for a script.
 
 1. Mint an operator key for CI. Use the role `org_operator`, or
-   `org_hook_publisher` when the config declares hooks. Do not use
+   `org_hook_publisher` when the config declares hooks or a module. Do not use
    `org_admin`. An org admin mints it in Deploy: open **Access**, choose **Create API key**,
-   and pick the role. `atc operator create` does not use an `atc auth login`
-   session. It reads an org-admin or platform-admin API key from
-   `ATC_ADMIN_TOKEN`, `--admin-token-file` or `--admin-token-stdin`:
+   and pick the role. `atc operator create` uses an admin API key when one is
+   set (`ATC_ADMIN_TOKEN`, `--admin-token-file` or `--admin-token-stdin`).
+   Otherwise it uses `ATC_SERVER_TOKEN` when that is set, and then your
+   `atc auth login` session. To use your login, unset `ATC_SERVER_TOKEN`
+   first. The login must be an org admin or a platform admin:
 
    ```bash
-   atc operator create --admin-token-file <org-admin-key-file> --name ci --key-label github-actions --role org_operator --org <org-id>
+   atc operator create --name ci --key-label github-actions --role org_operator --org <org-id>
+   # For hooks or a module:
+   atc operator create --name ci --key-label github-actions --role org_hook_publisher --org <org-id>
    ```
 
    On your own server, add `--server <url>`.
@@ -210,6 +351,10 @@ The action never publishes an unsigned release. With `deliver: true`:
 - The token reaches `atc` as `ATC_SERVER_TOKEN`. The key reaches `atc` as a
   file, `$RUNNER_TEMP/atc-action-home/org-keys/<org>.key`, mode 0600. Neither
   is ever on a command line.
+- The action removes a credential that the job sets for `atc`, such as
+  `ATC_SERVER_TOKEN` or `ATC_CLIENT_SECRET`, from the environment of each
+  step. With `token`, the publish call gets the `token` input as
+  `ATC_SERVER_TOKEN`. No other program gets a credential.
 - The action masks the token and the trimmed key, because GitHub masks only
   the exact secret string.
 - `atc` runs with `ATC_CONFIG_HOME` set to that private directory. It does not
@@ -360,7 +505,9 @@ jobs:
 ```
 
 The ECR login step writes the docker config that skopeo reads for the source.
-The `token` is used only for the atc registry.
+The `token` is used only for the atc registry. The mirror never runs `atc`. So
+it removes a credential that the job sets for `atc`, such as `ATC_SERVER_TOKEN`
+or `ATC_CLIENT_SECRET`, from the environment of each program that it runs.
 
 ### Mirror inputs
 
@@ -418,7 +565,7 @@ include:
 ```
 
 `install-url` is the URL of the atc installer, as on GitHub. `server` is your
-atc-server URL. Leave the line out when the config's `server` block names it.
+atc-server URL. Keep the line, unless the job sets `ATC_SERVER_URL`.
 
 Use the full 40-character SHA. The job is named `atc-publish`. It runs on a
 tag that starts with `v`, in the `release` environment. `stage` must be one
@@ -430,7 +577,7 @@ The inputs are the GitHub inputs without `token` and `signing-key`, plus:
 |---|---|---|
 | `stage` | `deploy` | Stage of the job. It must be in your `stages`. |
 | `environment` | `release` | Environment of the job. Scope the variables to it. |
-| `image` | `debian:bookworm-slim` | Job image. It needs `bash`. As root on an image with `apt-get` or `apk`, the job installs `curl`, `jq` and CA certificates when they are missing. |
+| `image` | `debian:bookworm-slim` | Job image. It needs `bash`. As root on an image with `apt-get` or `apk`, the job installs `curl`, `jq`, CA certificates and OpenSSL 3 when they are missing. The image's package repositories must have OpenSSL 3 (Debian 12, Ubuntu 22.04, Alpine 3.17 or later). |
 
 The token and the key are CI/CD variables, never inputs. GitLab writes inputs
 into the expanded configuration, which the pipeline editor shows. In Settings
@@ -503,8 +650,8 @@ pipelines:
 ```
 
 `ATC_ACTION_INSTALL_URL` is the URL of the atc installer, as on GitHub.
-`ATC_ACTION_SERVER` is your atc-server URL. Leave it out when the config's
-`server` block names it.
+`ATC_ACTION_SERVER` is your atc-server URL. Keep it, unless the step sets
+`ATC_SERVER_URL`.
 
 Use the full 40-character SHA. The step downloads the archive without
 authentication, so the archive URL works only while this repository is
@@ -519,7 +666,9 @@ replace its last line with this line, which downloads nothing:
 
 The image needs `bash`, `curl`, `tar` and CA certificates, because the
 step's own lines use them. As root on an image with `apt-get` or `apk`, the
-step installs `jq` when it is missing.
+step installs `jq` and OpenSSL 3 when they are missing. OpenSSL 3 checks the
+signature of the atc installer. The image's package repositories must have
+OpenSSL 3 (Debian 12, Ubuntu 22.04, Alpine 3.17 or later).
 
 `env -u` keeps the secured variables out of `curl` and `tar`. The
 `after-script` removes the key directory after a self-hosted runner kills the
@@ -572,11 +721,13 @@ requests here. Found a bug or stuck on setup? Open an issue.
 
 The scripts are:
 
-- `scripts/install-atc.sh` installs the atc CLI.
+- `scripts/install-atc.sh` checks the signature of the atc installer, then
+  runs it to install the atc CLI.
 - `scripts/publish.sh` lints and publishes.
 - `scripts/run.sh <platform>` is the entry point on GitLab CI and Bitbucket
-  Pipelines. It maps the platform's variables, checks for curl, jq and CA
-  certificates, and runs the other two scripts. GitHub does not use it.
+  Pipelines. It maps the platform's variables, checks for curl, jq, CA
+  certificates and OpenSSL 3, and runs the other two scripts. GitHub does
+  not use it.
 - `scripts/platform.sh` loads the platform adapter,
   `scripts/platform-<name>.sh`. The adapter holds all the code that differs
   per platform: how the scripts report errors, outputs and the summary, and

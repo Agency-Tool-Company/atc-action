@@ -110,6 +110,7 @@ jobs:
           channel: <channel>
           deliver: true
           install-url: <install-url>
+          server: <server-url>
 
   attach:
     name: attach the Sigstore bundles

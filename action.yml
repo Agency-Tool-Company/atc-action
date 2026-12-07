@@ -10,9 +10,25 @@ branding:
 inputs:
   token:
     description: >-
-      Operator API key for the org (role org_operator, or org_hook_publisher
-      when the config declares hooks). Store it as a GitHub environment secret.
-    required: true
+      The operator API key of the org, from an environment secret, or empty
+      when `federation-rule` and `federation-audience` replace it. The key
+      needs the role `org_operator`, or `org_hook_publisher` when the config
+      declares hooks or a module.
+    required: false
+    default: ""
+  federation-rule:
+    description: >-
+      The rule id that `atc operator federate github` printed, which replaces
+      `token` and needs `federation-audience`, `server` and the job permission
+      `id-token: write`.
+    required: false
+    default: ""
+  federation-audience:
+    description: >-
+      The audience that `atc operator federate github` printed with the rule
+      id, an https:// URL.
+    required: false
+    default: ""
   channel:
     description: Server channel to publish into, for example `stable`.
     required: true
@@ -39,7 +55,9 @@ inputs:
     required: false
     default: ""
   server:
-    description: atc-server URL. Defaults to the config's `server` block.
+    description: >-
+      The atc-server URL, required with `federation-rule`, and otherwise
+      required unless the job sets `ATC_SERVER_URL`.
     required: false
     default: ""
   console-url:
@@ -96,8 +114,14 @@ runs:
         ATC_ACTION_TEMP: ${{ runner.temp }}
         ATC_ACTION_TRACK: ${{ inputs.atc-track }}
         ATC_ACTION_INSTALL_URL: ${{ inputs.install-url }}
+        # The destination is checked before anything is installed.
+        ATC_ACTION_SERVER: ${{ inputs.server }}
       # Through bash, so a copy of the action that lost the executable bit runs.
-      run: bash "$GITHUB_ACTION_PATH/scripts/install-atc.sh"
+      # drop_id_token_request masks the runner's OIDC request token and unsets
+      # it before curl, the installer and atc run. Only Publish keeps it. The
+      # first unset removes a credential that the job set for atc. Only the
+      # publish call of publish.sh gets a credential.
+      run: unset ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE && . "$GITHUB_ACTION_PATH/scripts/platform-github.sh" && drop_id_token_request && bash "$GITHUB_ACTION_PATH/scripts/install-atc.sh"
 
     # Every input reaches the script through env. A `${{ }}` inlined in `run:`
     # is printed in the expanded script under debug logging, and it is a
@@ -110,6 +134,8 @@ runs:
         ATC_ACTION_TEMP: ${{ runner.temp }}
         ATC_ACTION_WORKSPACE: ${{ github.workspace }}
         ATC_ACTION_TOKEN: ${{ inputs.token }}
+        ATC_ACTION_FEDERATION_RULE: ${{ inputs.federation-rule }}
+        ATC_ACTION_FEDERATION_AUDIENCE: ${{ inputs.federation-audience }}
         ATC_ACTION_SIGNING_KEY: ${{ inputs.signing-key }}
         ATC_ACTION_CHANNEL: ${{ inputs.channel }}
         ATC_ACTION_VERSION: ${{ inputs.version }}
@@ -124,7 +150,9 @@ runs:
 
     # publish.sh removes its key directory on exit. This step covers a run that
     # was killed before that trap ran, which matters on a self-hosted runner.
+    # The rm runs also when the adapter cannot be read. The inline unset then
+    # keeps the OIDC request pair and a job credential for atc from rm.
     - name: Remove signing key
       if: always()
       shell: bash
-      run: rm -rf -- "$RUNNER_TEMP/atc-action-home"
+      run: . "$GITHUB_ACTION_PATH/scripts/platform-github.sh" && drop_id_token_request; unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE; rm -rf -- "$RUNNER_TEMP/atc-action-home"

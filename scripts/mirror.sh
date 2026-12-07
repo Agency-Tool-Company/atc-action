@@ -32,6 +32,10 @@
 #   and the runner variables that the adapter names
 set -euo pipefail
 
+# A credential that the job set for atc. The mirror never runs atc, so no
+# child process (skopeo, jq, base64, rm) gets one.
+unset ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE
+
 # Shell-only path splitting: an external dirname would inherit the token,
 # which is still in the environment here.
 case "${BASH_SOURCE[0]}" in

@@ -106,8 +106,55 @@ input_name() {
   fi
 }
 
+# token_hint [federation]: publish.sh passes federation, because the Publish
+# step also takes a federation rule. The mirror action does not.
 token_hint() {
-  printf '%s' "Pass an operator API key, for example \${{ secrets.ATC_TOKEN }}."
+  if [ "${1:-}" = federation ]; then
+    printf '%s' "Pass an operator API key, for example \${{ secrets.ATC_TOKEN }}, or set the federation-rule and federation-audience inputs."
+  else
+    printf '%s' "Pass an operator API key, for example \${{ secrets.ATC_TOKEN }}."
+  fi
+}
+
+# Federation: atc reads the federation-rule and federation-audience inputs as
+# ATC_FEDERATION_RULE and ATC_FEDERATION_AUDIENCE, gets the job's OIDC token
+# with the runner's ACTIONS_ID_TOKEN_REQUEST_ pair, and exchanges it. Only
+# this adapter reads the pair: the GitLab include must not hold that code.
+federation_source() {
+  printf 'github_federation_env'
+}
+
+# drop_id_token_request: mask the runner's request token and unset the
+# ACTIONS_ID_TOKEN_REQUEST_ pair. In a job with `id-token: write`, the runner
+# gives the pair to every step. Each step of action.yml and mirror/action.yml
+# except Publish calls this before its first child process. So no other
+# program can get an OIDC token for the job.
+drop_id_token_request() {
+  [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || mask "$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+}
+
+# take_id_token_request: publish.sh calls it before its first child process.
+# It keeps the pair in shell variables for the publish call, then drops it
+# from the environment as the other steps do.
+take_id_token_request() {
+  id_token_request_url="${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+  id_token_request_token="${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+  drop_id_token_request
+}
+
+# require_id_token_request: fail when the runner gave this step no pair.
+require_id_token_request() {
+  if [ -z "${id_token_request_url:-}" ] || [ -z "${id_token_request_token:-}" ]; then
+    fail id-token "federation needs an OIDC token from the runner, and this step cannot request one. Add 'permissions: id-token: write' to the job."
+  fi
+}
+
+# with_id_token_request <command...>: run the command with the pair in its
+# environment. Only the publish call of publish.sh uses it.
+with_id_token_request() {
+  ACTIONS_ID_TOKEN_REQUEST_URL="$id_token_request_url" \
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN="$id_token_request_token" "$@"
 }
 
 # GitHub gets the mask of the trimmed form, so a secret with whitespace is

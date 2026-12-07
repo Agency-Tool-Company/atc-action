@@ -19,12 +19,23 @@
 # log: it is written with the printf builtin and only the file path is ever
 # printed.
 #
+# The credential is the token, or a federation rule and audience on a
+# platform whose adapter defines federation_source (credential_mode picks
+# one). With federation, atc asks the runner for an OIDC token and exchanges
+# it itself. The adapter takes the runner's OIDC request out of the
+# environment (take_id_token_request) and gives it to the publish call only
+# (with_id_token_request), with the rule and the audience. The action stores
+# and exports no credential.
+#
 # Usage: publish.sh   (inputs arrive as env; see action.yml and run.sh)
 #
 # Required env:
 #   ATC_ACTION_PLATFORM   the platform adapter to load
 #   ATC_ACTION_TEMP       the temp root
-#   ATC_ACTION_TOKEN, ATC_ACTION_CHANNEL, ATC_ACTION_VERSION
+#   ATC_ACTION_CHANNEL, ATC_ACTION_VERSION
+#   ATC_ACTION_TOKEN, or (federation only) ATC_ACTION_FEDERATION_RULE,
+#   ATC_ACTION_FEDERATION_AUDIENCE, ATC_ACTION_SERVER and the runner's
+#   OIDC request variables that the adapter names
 #   and the runner variables that the adapter names
 # Optional env:
 #   ATC_ACTION_DELIVER, ATC_ACTION_SIGNING_KEY, ATC_ACTION_ORG,
@@ -61,6 +72,82 @@ output_value() {
   output_rules "$1" "$2"
 }
 
+# credential_mode <platform> <token> <rule> <audience> <server input>
+# [<job credential> [<job client credential>]]: print the credential mode,
+# token or federation. The job credential is the name of a credential
+# variable for atc that the job set, or empty. The job client credential is
+# the name of a client credential variable that the job set, or empty. On a
+# refusal, print the title and the message on two lines and return 1. It
+# uses builtins only, and it changes nothing, so a command substitution can
+# call it. Federation needs an adapter that defines federation_source.
+credential_mode() {
+  local platform="$1" token="$2" rule="$3" audience="$4" server="$5" job_credential="${6:-}"
+  local job_client="${7:-}" hex4='[0-9A-Fa-f]{4}' other="" fn
+  if [ -z "$rule$audience" ]; then
+    if [ -z "$token" ]; then
+      printf 'token\nthe token is empty. %s' "$(token_hint federation)"
+      return 1
+    fi
+    # The publish call gets the token as ATC_SERVER_TOKEN, which replaces
+    # one from the job. A client credential would reach atc beside it.
+    if [ -n "$job_client" ]; then
+      printf 'token\nset %s or %s, not both. atc takes one credential.' "$job_client" "$(secret_name token)"
+      return 1
+    fi
+    printf token
+    return 0
+  fi
+  if ! declare -F federation_source > /dev/null; then
+    printf 'federation-rule\nfederation is not available on %s. Unset ATC_ACTION_FEDERATION_RULE and ATC_ACTION_FEDERATION_AUDIENCE, and use ATC_TOKEN.' "$platform"
+    return 1
+  fi
+  # Without these, the request pair would stay in the environment or the
+  # publish would stop with a missing command.
+  for fn in take_id_token_request require_id_token_request with_id_token_request; do
+    if ! declare -F "$fn" > /dev/null; then
+      printf 'federation-rule\nfederation is not complete on %s: its adapter does not define %s. Use %s.' \
+        "$platform" "$fn" "$(secret_name token)"
+      return 1
+    fi
+  done
+  if [ -n "$token" ]; then
+    other="$(secret_name token)"
+  elif [ -n "$job_credential" ]; then
+    other="$job_credential"
+  fi
+  if [ -n "$other" ]; then
+    printf 'token\nset %s or %s with %s, not both. Federation replaces the token.' \
+      "$other" "$(input_name federation-rule)" "$(input_name federation-audience)"
+    return 1
+  fi
+  if [ -z "$rule" ]; then
+    printf 'federation-rule\n%s is empty. Federation needs it and %s.' \
+      "$(input_name federation-rule)" "$(input_name federation-audience)"
+    return 1
+  fi
+  if [ -z "$audience" ]; then
+    printf 'federation-audience\n%s is empty. Federation needs it and %s.' \
+      "$(input_name federation-audience)" "$(input_name federation-rule)"
+    return 1
+  fi
+  if ! [[ "$rule" =~ ^$hex4$hex4-$hex4-$hex4-$hex4-$hex4$hex4$hex4$ ]]; then
+    printf "federation-rule\n%s must be a rule id (a UUID), not '%s'" "$(input_name federation-rule)" "$rule"
+    return 1
+  fi
+  case "$audience" in
+    https://*) ;;
+    *)
+      printf "federation-audience\n%s must start with https://, not '%s'" "$(input_name federation-audience)" "$audience"
+      return 1
+      ;;
+  esac
+  if [ -z "$server" ]; then
+    printf 'server\nfederation needs %s; atc never sends an OIDC token to a default server' "$(input_name server)"
+    return 1
+  fi
+  printf federation
+}
+
 # ── Environment ───────────────────────────────────────────────────────────────
 
 temp="${ATC_ACTION_TEMP:-}"
@@ -85,10 +172,39 @@ config="${ATC_ACTION_CONFIG:-}"
 only="${ATC_ACTION_ONLY:-}"
 wait_flag="${ATC_ACTION_WAIT:-false}"
 workspace="${ATC_ACTION_WORKSPACE:-}"
+rule="${ATC_ACTION_FEDERATION_RULE:-}"
+audience="${ATC_ACTION_FEDERATION_AUDIENCE:-}"
+# A credential that the job sets for atc itself. With federation it is
+# refused, because atc could read it in place of the rule. atc counts a
+# client id or a client scope without the secret as a client credential too.
+# A client credential is also refused with the token input.
+job_client=""
+for name in ATC_CLIENT_SCOPE ATC_CLIENT_ID ATC_CLIENT_SECRET; do
+  if [ -n "${!name:-}" ]; then
+    job_client="$name"
+  fi
+done
+job_credential="$job_client"
+if [ -n "${ATC_SERVER_TOKEN:-}" ]; then
+  job_credential=ATC_SERVER_TOKEN
+fi
+# The action passes its own rule and audience to each call that needs them.
+# A pair that the job sets never reaches atc.
+unset ATC_FEDERATION_RULE ATC_FEDERATION_AUDIENCE
+# The runner's OIDC request is a secret too. A federation adapter keeps it in
+# shell variables, masks it and removes it from the environment. Then every
+# OIDC request variable is removed, also when the adapter does not take it.
+if declare -F take_id_token_request > /dev/null; then
+  take_id_token_request
+fi
+unset_id_token_requests
 # The secrets now live only in shell variables. Remove them from the
-# environment so no child process (lint, publish, jq) inherits them. The token
-# goes back into the environment for the publish call only.
+# environment so no child process (lint, import, jq) inherits them. The
+# credential goes back into the environment for the publish call only.
 unset ATC_ACTION_TOKEN ATC_ACTION_SIGNING_KEY
+# A credential that the job set for atc goes too, in both modes. The checks
+# below need only its name, which job_credential and job_client keep.
+unset ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE
 # After the unset: rm is the first child process, and it gets no secret.
 clear_outputs
 
@@ -104,15 +220,31 @@ require_bool() {
 
 require_bool deliver "$deliver"
 require_bool wait "$wait_flag"
-[ -n "$token" ] || fail token "the token is empty. $(token_hint)"
+# The refusal comes back as two lines, so fail runs here and its error line
+# reaches the log.
+if ! mode="$(credential_mode "$ATC_ACTION_PLATFORM" "$token" "$rule" "$audience" "$server" \
+  "$job_credential" "$job_client")"; then
+  fail "${mode%%$'\n'*}" "${mode#*$'\n'}"
+fi
 [ -n "$channel" ] || fail channel "$(input_name channel) is empty"
 [ -n "$version" ] || fail version "$(input_name version) is empty"
+# The destination is the server input, else ATC_SERVER_URL as the job set it.
+# A blank ATC_SERVER_URL reaches atc, which refuses it. The config's server
+# block names no destination here: atc sends a token only to a server that
+# the job named, and the config may come from anywhere above the checkout.
+if [ -z "$server" ] && [ -z "${ATC_SERVER_URL+x}" ]; then
+  fail server "no server to send the token to. Set $(input_name server) to your atc-server URL; the setup that 'atc ci' prints already sets it"
+fi
 # Check the outputs that come from inputs now, so a bad value fails before
 # anything is published. The console link is checked in the form it takes.
 output_value version "$version"
 [ -z "$console_url" ] || output_value console-url "${console_url%/}/channels/deliveries/x"
-secret_as_stored token "$token_raw" "$token"
-mask "$token"
+if [ "$mode" = federation ]; then
+  require_id_token_request
+else
+  secret_as_stored token "$token_raw" "$token"
+  mask "$token"
+fi
 
 only_args=()
 # Split on whitespace, but never expand a glob such as `app*` against the cwd.
@@ -165,8 +297,57 @@ run_atc() {
   ATC_CONFIG_HOME="$home" "$atc_bin" --non-interactive "$@"
 }
 
+# run_atc_with_credential <args...>: run atc with the credential of the mode
+# in its environment. Only the publish call uses it.
+run_atc_with_credential() {
+  if [ "$mode" = federation ]; then
+    ATC_FEDERATION_RULE="$rule" ATC_FEDERATION_AUDIENCE="$audience" \
+      with_id_token_request run_atc "$@"
+  else
+    ATC_SERVER_TOKEN="$token" run_atc "$@"
+  fi
+}
+
 config_args=()
 [ -n "$config" ] && config_args=(-c "$config")
+
+# ── Federation preflight ──────────────────────────────────────────────────────
+
+# An atc older than the federation support ignores the two variables and
+# publishes with no credential. So the installed atc must report them as its
+# credential source before anything else runs. The preflight gets no request
+# token: the source comes from the two variables alone.
+#
+# Only a status that atc reported says which atc this is. A failed call, an
+# error document ("ok": false, also with exit 0), or output that is not a JSON
+# object, names no track. Under --json atc writes
+# its error document only to stdout, and this step captures it. So the
+# refusal carries what atc printed: the code and the message of the
+# document, else the start of the output.
+if [ "$mode" = federation ]; then
+  command -v jq > /dev/null ||
+    fail jq "jq is not installed. The federation preflight needs it to read the status that atc reports."
+  set +e
+  auth_json="$(ATC_FEDERATION_RULE="$rule" ATC_FEDERATION_AUDIENCE="$audience" run_atc --json auth status)"
+  auth_status=$?
+  set -e
+  auth_source=""
+  if [ "$auth_status" -ne 0 ] || [ -z "$auth_json" ] ||
+    ! auth_source="$(jq -er 'if type != "object" then error("not an object")
+      elif .ok == false then error("an error document") else .credential_source // "" end' \
+      <<< "$auth_json" 2> /dev/null)"; then
+    [ -n "$auth_json" ] || fail "atc auth status" "atc auth status failed (exit $auth_status) and printed nothing"
+    # "<code>: <message>", or only the message when the document has no code.
+    auth_error="$(jq -r 'if type == "object" and (.message | type) == "string"
+      then [(.code // empty | tostring), .message] | join(": ") else empty end' <<< "$auth_json" 2> /dev/null)" ||
+      auth_error=""
+    [ -z "$auth_error" ] || fail "atc auth status" "atc auth status failed (exit $auth_status): $auth_error"
+    fail "atc auth status" "atc auth status failed (exit $auth_status) and printed no JSON error. Its output, cut to 200 characters: ${auth_json:0:200}"
+  fi
+  if [ "$auth_source" != "$(federation_source)" ]; then
+    fail "atc auth status" "this atc does not read ATC_FEDERATION_RULE; set atc-track to nightly. It reports the credential source '$auth_source'."
+  fi
+fi
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
 
@@ -211,11 +392,11 @@ err_file="$temp/atc-action-publish.err"
 publish_once() {
   local -a statuses
   # stdout (the JSON report) goes to a file. stderr goes to the log live and
-  # to a file, so a failure can be explained. The token reaches atc only as
-  # env.
+  # to a file, so a failure can be explained. The credential reaches atc only
+  # as env.
   exec 3> "$out_file"
   set +e
-  ATC_SERVER_TOKEN="$token" run_atc --json \
+  run_atc_with_credential --json \
     "${config_args[@]+"${config_args[@]}"}" "${publish_args[@]}" 2>&1 1>&3 3>&- |
     tee "$err_file" >&2
   statuses=("${PIPESTATUS[@]}")
@@ -307,7 +488,10 @@ if [ "$publish_status" -ne 0 ]; then
   haystack="$err_msg"$'\n'"$(cat "$err_file")"
   case "$haystack" in
     *'admin route not found'*)
-      fail "atc ota publish" "the server refused the token. Check that $(secret_name token) holds a live operator API key for this org with role org_operator (or org_hook_publisher when the config declares hooks)."
+      if [ "$mode" = federation ]; then
+        fail "atc ota publish" "the server refused the federated credential. Check that $(input_name federation-rule) names a rule of this org that admits this repository and environment, and that $(input_name federation-audience) is the audience of that rule. The key of the rule needs role org_operator (or org_hook_publisher when the config declares hooks or a module)."
+      fi
+      fail "atc ota publish" "the server refused the token. Check that $(secret_name token) holds a live operator API key for this org with role org_operator (or org_hook_publisher when the config declares hooks or a module)."
       ;;
     *'does not verify against an active org key'*)
       fail "atc ota publish" "the server does not know this signing key. Register it with 'atc org key register --org $org' as an org admin, then re-run: the run adopts the release it created."

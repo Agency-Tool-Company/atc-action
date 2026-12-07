@@ -11,7 +11,8 @@
 #   2. It defaults ATC_ACTION_VERSION and ATC_ACTION_WORKSPACE to the values
 #      that the adapter's run_defaults gives: the tag or branch name, and the
 #      checkout directory.
-#   3. It makes sure curl, jq and CA certificates are present. When one is
+#   3. It makes sure curl, jq, CA certificates and OpenSSL 3 are present
+#      (install-atc.sh checks the installer signature with OpenSSL 3). When one is
 #      missing and the job runs as root with apt-get or apk, it installs it.
 #      Otherwise it fails and names what is missing.
 #   4. It makes a private 0700 temp dir, $TMPDIR/atc-action-<run id>. An
@@ -55,14 +56,18 @@ run_defaults
 unset ATC_TOKEN ATC_SIGNING_KEY
 # Shell variables only, not exported: no child (id, mkdir, the package
 # manager, the installer) has them in its environment. The publish call alone
-# gets them, as a prefix assignment. A pair the job set in the environment
-# loses its export too.
+# gets them, exported in its own subshell. A pair the job set in the
+# environment loses its export too.
 export -n ATC_ACTION_TOKEN ATC_ACTION_SIGNING_KEY
+# A credential that the job set for atc also loses its export. publish.sh gets
+# it back, refuses or drops it, and gives atc only the credential of its mode.
+job_credentials=(ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE)
+export -n "${job_credentials[@]}"
 
 # without_secrets <command...>: run a command with the secrets unset, as
 # defense in depth on top of the missing export.
 without_secrets() (
-  unset ATC_ACTION_TOKEN ATC_ACTION_SIGNING_KEY
+  unset ATC_ACTION_TOKEN ATC_ACTION_SIGNING_KEY "${job_credentials[@]}"
   "$@"
 )
 
@@ -98,6 +103,10 @@ find_missing() {
   command -v curl > /dev/null || missing+=(curl)
   command -v jq > /dev/null || missing+=(jq)
   have_ca || missing+=(ca-certificates)
+  # install-atc.sh checks the installer signature with OpenSSL 3 (pkeyutl
+  # -rawin), and refuses to run the installer without it.
+  { command -v openssl > /dev/null && [[ "$(without_secrets openssl pkeyutl -help 2>&1)" == *-rawin* ]]; } ||
+    missing+=(openssl)
 }
 
 find_missing
@@ -142,5 +151,9 @@ export ATC_ACTION_TEMP
 # The installer is downloaded code: it gets no secret.
 without_secrets bash "$here/install-atc.sh"
 PATH="$ATC_ACTION_TEMP/atc-bin:$PATH"
-ATC_ACTION_TOKEN="$ATC_ACTION_TOKEN" ATC_ACTION_SIGNING_KEY="$ATC_ACTION_SIGNING_KEY" \
-  bash "$here/publish.sh"
+# bash puts no unset variable into the environment of a child, so a job
+# credential that the job did not set stays absent.
+(
+  export ATC_ACTION_TOKEN ATC_ACTION_SIGNING_KEY "${job_credentials[@]}"
+  exec bash "$here/publish.sh"
+)

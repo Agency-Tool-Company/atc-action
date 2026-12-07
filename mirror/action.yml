@@ -48,6 +48,11 @@ runs:
     # Every input reaches the script through env. A `${{ }}` inlined in `run:`
     # is printed in the expanded script under debug logging, and it is a
     # script-injection path.
+    # A job that logs in to ECR has `id-token: write`, so the runner gives
+    # each step its OIDC request pair. The mirror needs no OIDC token.
+    # drop_id_token_request masks the request token and unsets the pair
+    # before skopeo, jq and rm run. mirror.sh unsets a credential that the job
+    # set for atc, such as ATC_SERVER_TOKEN, before its first child process.
     - name: Mirror
       id: mirror
       shell: bash
@@ -59,11 +64,13 @@ runs:
         ATC_ACTION_NAMESPACE: ${{ inputs.namespace }}
         ATC_ACTION_IMAGES: ${{ inputs.images }}
         ATC_ACTION_IMAGE_PLATFORM: ${{ inputs.platform }}
-      run: bash "$GITHUB_ACTION_PATH/../scripts/mirror.sh"
+      run: . "$GITHUB_ACTION_PATH/../scripts/platform-github.sh" && drop_id_token_request && bash "$GITHUB_ACTION_PATH/../scripts/mirror.sh"
 
     # mirror.sh removes its auth file on exit. This step covers a run that was
     # killed before that trap ran, which matters on a self-hosted runner.
+    # The rm runs also when the adapter cannot be read. The inline unset then
+    # keeps the OIDC request pair and a job credential for atc from rm.
     - name: Remove auth file
       if: always()
       shell: bash
-      run: rm -rf -- "$RUNNER_TEMP/atc-action-mirror"
+      run: . "$GITHUB_ACTION_PATH/../scripts/platform-github.sh" && drop_id_token_request; unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN ATC_SERVER_TOKEN ATC_CLIENT_SECRET ATC_CLIENT_ID ATC_CLIENT_SCOPE; rm -rf -- "$RUNNER_TEMP/atc-action-mirror"
